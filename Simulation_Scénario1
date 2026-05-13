@@ -1,0 +1,346 @@
+scripts/R/simulation.R
+# ============================================================
+# Scenario 1: Normale Homocédastiques
+# Tests : ASANOVA, Vraisemblance, RASANOVA
+#============================================================
+library(expectreg)
+library(ggplot2)
+library(dplyr)
+set.seed(42)
+
+# ============================================================
+# 1. Calcul des expectils via expectreg 
+# ============================================================
+
+expectile_val <- function(y, tau) {
+  tryCatch({
+    fit <- expectreg.ls(y ~ 1, expectiles = tau, smooth = "none")
+    as.numeric(fit$coefficients)
+  }, error = function(e) {
+    mu <- mean(y)
+    for (i in 1:200) {
+      psi    <- ifelse(y - mu >= 0, tau, 1 - tau)
+      mu_new <- sum(psi * y) / sum(psi)
+      if (abs(mu_new - mu) < 1e-8) break
+      mu <- mu_new
+    }
+    mu
+  })
+}
+
+expectiles_groupes <- function(y, groupe, tau) {
+  niveaux <- unique(groupe)
+  mu_i    <- setNames(numeric(length(niveaux)), as.character(niveaux))
+  for (g in niveaux)
+    mu_i[as.character(g)] <- expectile_val(y[groupe == g], tau)
+  return(mu_i)
+}
+
+expectile_global <- function(y, tau) expectile_val(y, tau)
+
+# ============================================================
+# 2. POIDS psi_tau
+# ============================================================
+
+psi_tau <- function(residus, tau) ifelse(residus >= 0, tau, 1 - tau)
+
+# ============================================================
+# 3. SOMMES DE CARRES ASYMETRIQUES
+# ============================================================
+
+ASSB <- function(y, groupe, tau) {
+  mu_g <- expectile_global(y, tau)
+  mu_i <- expectiles_groupes(y, groupe, tau)
+  total <- 0
+  for (g in unique(groupe)) {
+    idx    <- groupe == g
+    psi_ij <- psi_tau(y[idx] - mu_i[as.character(g)], tau)
+    total  <- total + sum(psi_ij) * (mu_i[as.character(g)] - mu_g)^2
+  }
+  return(total)
+}
+
+ASSW <- function(y, groupe, tau) {
+  mu_i  <- expectiles_groupes(y, groupe, tau)
+  total <- 0
+  for (g in unique(groupe)) {
+    idx    <- groupe == g
+    psi_ij <- psi_tau(y[idx] - mu_i[as.character(g)], tau)
+    total  <- total + sum(psi_ij * (y[idx] - mu_i[as.character(g)])^2)
+  }
+  return(total)
+}
+
+# ============================================================
+# 4. LES 3 TESTS
+# ============================================================
+
+####### Analyse de la Variance Asymétrique (ASANOVA)
+test_asanova <- function(y, groupe, tau) {
+  r <- length(unique(groupe)); n <- length(y)
+  assb <- ASSB(y, groupe, tau); assw <- ASSW(y, groupe, tau)
+  if (is.na(assw) || assw == 0) return(NA)
+  F_stat <- (assb / (r - 1)) / (assw / (n - r))
+  pf(F_stat, df1 = r - 1, df2 = n - r, lower.tail = FALSE)
+}
+
+########## Test des Rapports de Vraisemblance
+test_vraisemblance <- function(y, groupe, tau) {
+  r    <- length(unique(groupe))
+  mu_i <- expectiles_groupes(y, groupe, tau)
+  lv_c <- 0
+  for (g in unique(groupe)) {
+    idx <- groupe == g; resid <- y[idx] - mu_i[as.character(g)]
+    psi <- psi_tau(resid, tau); lv_c <- lv_c - sum(psi * resid^2)
+  }
+  mu_g  <- expectile_global(y, tau); res_r <- y - mu_g
+  psi_r <- psi_tau(res_r, tau); lv_r <- -sum(psi_r * res_r^2)
+  L     <- 2 * (lv_c - lv_r)
+  if (is.na(L) || L < 0) return(NA)
+  pchisq(L, df = r - 1, lower.tail = FALSE)
+}
+
+###### Test de Permutation Robuste pour un Effet dans ASANOVA
+test_rasanova <- function(y, groupe, tau, B = 99) {
+  T_obs  <- ASSB(y, groupe, tau)
+  T_perm <- replicate(B, ASSB(y, sample(groupe), tau))
+  mean(T_perm >= T_obs)
+}
+
+# ============================================================
+# 5. SIMULATIONS
+# ============================================================
+
+simuler_tous_taus <- function(n, taus, beta=0 ,
+                              r = 3, n_sim, B_perm ) {
+  ni     <- rep(n %/% r, r)
+  groupe <- rep(seq_len(r), ni)
+  mu_vec <- rep(c(0, beta, 2 * beta), ni)
+  n_tau  <- length(taus)
+  
+  # Tableau : n_sim x 3_methodes x 3_tau
+  pvals <- array(NA_real_,
+                 dim      = c(n_sim, 3, n_tau),
+                 dimnames = list(NULL,
+                                 c("asanova","vrais","rasa"),
+                                 as.character(taus)))
+  
+  pb <- txtProgressBar(min = 0, max = n_sim, style = 3)
+  
+  for (s in seq_len(n_sim)) {
+    # UNE SEULE donnee pour les 3 tau
+    y <-   mu_vec + rnorm(sum(ni))
+    
+    for (t_idx in seq_along(taus)) {
+      tau <- taus[t_idx]
+      pvals[s,"asanova",t_idx] <- tryCatch(
+        test_asanova(y,groupe,tau),           error=function(e) NA)
+      pvals[s,"vrais",  t_idx] <- tryCatch(
+        test_vraisemblance(y,groupe,tau),     error=function(e) NA)
+      pvals[s,"rasa",   t_idx] <- tryCatch(
+        test_rasanova(y,groupe,tau,B=B_perm), error=function(e) NA)
+    }
+    setTxtProgressBar(pb, s)
+  }
+  close(pb)
+  return(pvals)
+}
+
+# ============================================================
+# 6. PARAMETRES
+# ============================================================
+
+n_sim    <- 1000
+B_perm   <- 99
+alpha    <- 0.05
+tailles  <- c(25, 50, 100, 250)
+taus     <- c(0.25, 0.50, 0.75)
+betas    <- c(0.50, 0.75, 1.00, 1.50)
+methodes <- c("asanova","vrais","rasa")
+taille_bloc_par_n <- c("25"=100, "50"=200, "100"=400, "250"=1000)
+
+# ============================================================
+# 7. ERREURS DE TYPE I
+# ============================================================
+
+cat("\n=== ERREURS DE TYPE I - Scenario 1 ===\n")
+results_typeI <- data.frame()
+
+for (n in tailles) {
+  cat("\n  n =", n, "\n")
+  taille_bloc <- taille_bloc_par_n[as.character(n)]
+  n_blocs     <- n_sim %/% taille_bloc
+  
+  # UNE simulation pour tous les tau
+  pv <- simuler_tous_taus(n, taus, beta=0, n_sim=n_sim, B_perm=B_perm)
+  
+  # Memes blocs pour les 3 tau -> meme variance -> memes boxplots
+  for (b in seq_len(n_blocs)) {
+    idx <- ((b-1)*taille_bloc + 1):(b*taille_bloc)
+    
+    for (t_idx in seq_along(taus)) {
+      tau  <- taus[t_idx]
+      bloc <- pv[idx, , t_idx, drop=FALSE]
+      
+      for (m in methodes) {
+        val <- mean(bloc[, m, 1] < alpha, na.rm=TRUE)
+        if (!is.nan(val) && is.finite(val))
+          results_typeI <- rbind(results_typeI, data.frame(
+            n=n, tau=as.character(tau), methode=m,
+            erreur=val, stringsAsFactors=FALSE))
+      }
+    }
+  }
+}
+results_typeI <- results_typeI %>% filter(!is.na(erreur), is.finite(erreur))
+
+# ============================================================
+# 8. PUISSANCE
+# ============================================================
+
+cat("\n=== PUISSANCE - Scenario 1 ===\n")
+results_power <- data.frame()
+
+for (n in tailles) {
+  taille_bloc <- taille_bloc_par_n[as.character(n)]
+  
+  for (beta in betas) {
+    cat("\n  n =", n, "| beta =", beta, "\n")
+    pv <- simuler_tous_taus(n, taus, beta=beta, n_sim=n_sim, B_perm=B_perm)
+    
+    for (t_idx in seq_along(taus)) {
+      tau <- taus[t_idx]
+      for (m in methodes) {
+        val <- mean(pv[,m,t_idx] < alpha, na.rm=TRUE)
+        if (!is.nan(val) && is.finite(val))
+          results_power <- rbind(results_power, data.frame(
+            n=n, tau=tau, beta=beta, methode=m,
+            puissance=val, stringsAsFactors=FALSE))
+      }
+    }
+  }
+}
+results_power <- results_power %>% filter(!is.na(puissance), is.finite(puissance))
+
+# ============================================================
+# 9. SAUVEGARDE
+# ============================================================
+
+save(results_typeI, results_power, file="resultats_S1.RData")
+write.csv(results_typeI, "results_typeI_S1.csv", row.names=FALSE)
+write.csv(results_power,  "results_power_S1.csv",  row.names=FALSE)
+cat("\nResultats sauvegardes\n")
+
+# ============================================================
+# 10. FIGURES  
+# ============================================================
+
+couleurs <- c("asanova"="#2E7A2E","vrais"="#2980B9","rasa"="#D4711A")
+methode_labels <- c("asanova"="ASANOVA","vrais"="Vraisemblance","rasa"="RASANOVA")
+
+couleurs_gradient <- c(
+  "asanova_0.25"="#1A6B1A","asanova_0.5"="#57A857","asanova_0.75"="#AADAAA",
+  "vrais_0.25"  ="#1A3A8F","vrais_0.5"  ="#4A7AD9","vrais_0.75"  ="#A8C0F0",
+  "rasa_0.25"   ="#7D3C00","rasa_0.5"   ="#D4711A","rasa_0.75"   ="#F5B97A"
+)
+breaks_ordre <- c(
+  "asanova_0.25","asanova_0.5","asanova_0.75",
+  "vrais_0.25",  "vrais_0.5",  "vrais_0.75",
+  "rasa_0.25",   "rasa_0.5",   "rasa_0.75"
+)
+labels_gradient <- c(
+  "asanova_0.25"="ASANOVA",      "asanova_0.5"="","asanova_0.75"="",
+  "vrais_0.25"  ="Vraisemblance","vrais_0.5"  ="","vrais_0.75"  ="",
+  "rasa_0.25"   ="RASANOVA",     "rasa_0.5"   ="","rasa_0.75"   =""
+)
+
+df_ti <- results_typeI %>%
+  mutate(
+    methode     = factor(methode, levels=methodes),
+    tau         = factor(tau, levels=c("0.25","0.5","0.75")),
+    n_label     = factor(paste0("n = ",n), levels=paste0("n = ",c(25,50,100,250))),
+    methode_tau = factor(paste0(methode,"_",tau), levels=breaks_ordre)
+  )
+
+theme_base <- theme_bw(base_size=12) +
+  theme(plot.title=element_text(face="bold",hjust=0.5,size=11),
+        plot.subtitle=element_text(hjust=0.5), legend.position="top",
+        strip.text=element_text(face="bold"), panel.grid.minor=element_blank())
+
+############################################### Boxplots 
+cat("\nGeneration boxplots...\n")
+p_box <- ggplot(df_ti, aes(x=tau, y=erreur, fill=methode_tau)) +
+  geom_boxplot(outlier.shape=NA,
+               position=position_dodge(width=0.75), width=0.65) +
+  geom_hline(yintercept=0.05, linetype="dashed", color="red", linewidth=0.8) +
+  scale_fill_manual(name="Methode", values=couleurs_gradient,
+                    breaks=breaks_ordre, labels=labels_gradient,
+                    guide=guide_legend(nrow=3, ncol=3, byrow=TRUE)) +
+  scale_x_discrete(labels=c("0.25"=expression(tau==0.25),
+                            "0.5" =expression(tau==0.50),
+                            "0.75"=expression(tau==0.75))) +
+  facet_wrap(~n_label, ncol=2) +
+  labs(title="Erreur de type I : ASANOVA vs Vraisemblance vs RASANOVA",
+       subtitle="Scenario 1 : Distributions normales Homoscedastiques",
+       x=expression(paste("Niveau asymetrique (",tau,")")),
+       y="Erreur de type I") +
+  coord_cartesian(ylim=c(0, 0.12)) + theme_base
+
+ggsave("S1_boxplots_R.png", p_box, width=13, height=8, dpi=150)
+cat("  Sauvegarde : S1_boxplots_R.png\n")
+
+################################################# Violinplots 
+cat("Generation violinplots...\n")
+p_vio <- ggplot(df_ti, aes(x=tau, y=erreur, fill=methode_tau)) +
+  geom_violin(position=position_dodge(width=0.75),
+              width=0.65, alpha=0.85, trim=FALSE) +
+  geom_boxplot(position=position_dodge(width=0.75), width=0.2,
+               outlier.shape=NA, fill="white", alpha=0.6) +
+  geom_hline(yintercept=0.05, linetype="dashed", color="red", linewidth=0.8) +
+  scale_fill_manual(name="Methode", values=couleurs_gradient,
+                    breaks=breaks_ordre, labels=labels_gradient,
+                    guide=guide_legend(nrow=3, ncol=3, byrow=TRUE)) +
+  scale_x_discrete(labels=c("0.25"=expression(tau==0.25),
+                            "0.5" =expression(tau==0.50),
+                            "0.75"=expression(tau==0.75))) +
+  facet_wrap(~n_label, ncol=2) +
+  labs(title="Erreur de type I : ASANOVA vs Vraisemblance vs RASANOVA",
+       subtitle="Scenario 1 : Distributions normales Homoscedastiques",
+       x=expression(paste("Niveau asymetrique (",tau,")")),
+       y="Erreur de type I") +
+  coord_cartesian(ylim=c(0, 0.12)) + theme_base
+
+ggsave("S1_violinplots_R.png", p_vio, width=13, height=8, dpi=150)
+cat("  Sauvegarde : S1_violinplots_R.png\n")
+
+############################################### Puissance 
+cat("Generation puissance...\n")
+df_pw <- results_power %>%
+  mutate(methode=factor(methode, levels=methodes),
+         n=factor(n, levels=c("25","50","100","250")))
+
+p_pow <- ggplot(df_pw, aes(x=beta, y=puissance,
+                           color=methode, linetype=n, shape=n)) +
+  geom_line(linewidth=1.2) + geom_point(size=3) +
+  facet_wrap(~tau, ncol=3,
+             labeller=labeller(tau=function(x) paste0("tau = ",x))) +
+  scale_color_manual(name="Methode", values=couleurs, labels=methode_labels) +
+  scale_linetype_manual(name="Taille (n)",
+                        values=c("25"="solid","50"="dashed","100"="dotdash","250"="dotted")) +
+  scale_shape_manual(name="Taille (n)",
+                     values=c("25"=16,"50"=15,"100"=17,"250"=18)) +
+  scale_x_continuous(breaks=betas) +
+  labs(title="Puissance : ASANOVA vs Vraisemblance vs RASANOVA",
+       subtitle="Scenario 1 : Distributions normales Homoscedastiques",
+       x=expression(paste("Taille d effet (",beta,")")),
+       y="Puissance") +
+  coord_cartesian(ylim=c(0,1)) +
+  theme_bw(base_size=12) +
+  theme(plot.title=element_text(face="bold",hjust=0.5,size=11),
+        plot.subtitle=element_text(hjust=0.5), legend.position="right",
+        strip.text=element_text(face="bold"), panel.grid.minor=element_blank())
+
+ggsave("S1_puissance_R.png", p_pow, width=14, height=6, dpi=150)
+cat("  Sauvegarde : S1_puissance_R.png\n")
+
+cat("\n=== TERMINE ===\n")
